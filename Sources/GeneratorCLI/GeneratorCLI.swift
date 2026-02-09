@@ -217,6 +217,14 @@ extension GeneratorCLI {
     @Option(help: "Container image from which to copy the target triple.")
     var fromContainerImage: String? = nil
 
+    @Option(
+      help: """
+        Path to a custom sysroot directory to use instead of downloading distribution packages. \
+        Cannot be combined with `--with-docker` or `--from-container-image`.
+        """
+    )
+    var customSysroot: String? = nil
+
     @Option(help: "Version of LLD linker to supply in the bundle.")
     var lldVersion = "17.0.5"
 
@@ -280,6 +288,10 @@ extension GeneratorCLI {
         name: distributionName,
         version: distributionVersion
       )
+      if self.customSysroot != nil && (self.withDocker || self.fromContainerImage != nil) {
+        throw StringError("--custom-sysroot cannot be combined with --with-docker or --from-container-image.")
+      }
+
       let hostTriples = try self.generatorOptions.deriveHostTriples()
       let targetTriple = self.deriveTargetTriple(hostTriples: hostTriples)
 
@@ -294,6 +306,7 @@ extension GeneratorCLI {
         fromContainerImage: self.fromContainerImage,
         hostSwiftPackagePath: self.generatorOptions.hostSwiftPackagePath,
         targetSwiftPackagePath: self.generatorOptions.targetSwiftPackagePath,
+        customSysrootPath: self.customSysroot,
         includeHostToolchain: self.generatorOptions.hostToolchain,
         logger: loggerWithLevel(from: self.generatorOptions)
       )

@@ -171,6 +171,12 @@ extension SwiftSDKGenerator {
       try await rsync(from: fromPath, to: pathWithinSwiftSDK)
     }
   }
+
+  func linkCustomSysroot(from sysrootPath: FilePath, to sdkDirPath: FilePath) throws {
+    logger.info("Symlinking custom sysroot into Swift SDK bundle...")
+    try self.createDirectoryIfNeeded(at: sdkDirPath.removingLastComponent())
+    try createSymlink(at: sdkDirPath, pointingTo: sysrootPath)
+  }
 }
 
 extension Triple {

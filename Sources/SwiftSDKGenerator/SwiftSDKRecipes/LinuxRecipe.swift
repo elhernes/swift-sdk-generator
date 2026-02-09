@@ -21,6 +21,7 @@ package struct LinuxRecipe: SwiftSDKRecipe {
     case docker(baseSwiftDockerImage: String)
     case localPackage(FilePath)
     case remoteTarball
+    case customSysroot(FilePath)
   }
 
   package enum HostSwiftSource: Sendable, Equatable {
@@ -55,6 +56,7 @@ package struct LinuxRecipe: SwiftSDKRecipe {
     fromContainerImage: String?,
     hostSwiftPackagePath: String?,
     targetSwiftPackagePath: String?,
+    customSysrootPath: String? = nil,
     includeHostToolchain: Bool = false,
     logger: Logger
   ) throws {
@@ -68,7 +70,9 @@ package struct LinuxRecipe: SwiftSDKRecipe {
     )
 
     let targetSwiftSource: LinuxRecipe.TargetSwiftSource
-    if let targetSwiftPackagePath {
+    if let customSysrootPath {
+      targetSwiftSource = .customSysroot(FilePath(customSysrootPath))
+    } else if let targetSwiftPackagePath {
       targetSwiftSource = .localPackage(FilePath(targetSwiftPackagePath))
     } else {
       if withDocker || fromContainerImage != nil {
@@ -167,7 +171,10 @@ package struct LinuxRecipe: SwiftSDKRecipe {
   }
 
   package var defaultArtifactID: String {
-    """
+    if case .customSysroot = self.targetSwiftSource {
+      return "\(self.versionsConfiguration.swiftVersion)_custom_\(self.mainTargetTriple.archName)"
+    }
+    return """
     \(self.versionsConfiguration.swiftVersion)_\(self.linuxDistribution.name.rawValue)_\(
       self.linuxDistribution
         .release
@@ -178,7 +185,10 @@ package struct LinuxRecipe: SwiftSDKRecipe {
   }
 
   func sdkDirPath(paths: PathsConfiguration) -> FilePath {
-    paths.swiftSDKRootPath
+    if case .customSysroot = self.targetSwiftSource {
+      return paths.swiftSDKRootPath.appending("custom.sdk")
+    }
+    return paths.swiftSDKRootPath
       .appending("\(self.linuxDistribution.name.rawValue)-\(self.linuxDistribution.release).sdk")
   }
 
@@ -194,7 +204,7 @@ package struct LinuxRecipe: SwiftSDKRecipe {
     switch self.targetSwiftSource {
     case .remoteTarball:
       items.append(artifacts.targetSwift)
-    case .docker, .localPackage: break
+    case .docker, .localPackage, .customSysroot: break
     }
 
     switch self.hostSwiftSource {
@@ -242,7 +252,6 @@ package struct LinuxRecipe: SwiftSDKRecipe {
     if !generator.isIncremental {
       try await generator.removeRecursively(at: sdkDirPath)
     }
-    try await generator.createDirectoryIfNeeded(at: sdkDirPath)
 
     var downloadableArtifacts = try DownloadableArtifacts(
       hostTriples: mainHostTriples,
@@ -258,28 +267,81 @@ package struct LinuxRecipe: SwiftSDKRecipe {
       itemsToDownload: { artifacts in itemsToDownload(from: artifacts) }
     )
 
-    if !self.shouldUseDocker {
-      switch linuxDistribution {
-      case .ubuntu(let version):
-        try await generator.downloadDebianPackages(
-          client,
-          engine,
-          requiredPackages: version.requiredPackages,
-          versionsConfiguration: self.versionsConfiguration,
+    if case let .customSysroot(sysrootPath) = self.targetSwiftSource {
+      // Symlink the custom sysroot in place — no copying, no post-processing.
+      // The sysroot is assumed to already contain all needed headers, libraries,
+      // Swift runtime, and modules.
+      try await generator.linkCustomSysroot(from: sysrootPath, to: sdkDirPath)
+    } else {
+      try await generator.createDirectoryIfNeeded(at: sdkDirPath)
+
+      if !self.shouldUseDocker {
+        switch linuxDistribution {
+        case .ubuntu(let version):
+          try await generator.downloadDebianPackages(
+            client,
+            engine,
+            requiredPackages: version.requiredPackages,
+            versionsConfiguration: self.versionsConfiguration,
+            sdkDirPath: sdkDirPath
+          )
+        case .debian(let version):
+          try await generator.downloadDebianPackages(
+            client,
+            engine,
+            requiredPackages: version.requiredPackages,
+            versionsConfiguration: self.versionsConfiguration,
+            sdkDirPath: sdkDirPath
+          )
+        default:
+          throw
+            GeneratorError
+            .distributionSupportsOnlyDockerGenerator(self.linuxDistribution)
+        }
+      }
+
+      switch self.targetSwiftSource {
+      case let .docker(baseSwiftDockerImage):
+        try await generator.copyTargetSwiftFromDocker(
+          targetDistribution: self.linuxDistribution,
+          baseDockerImage: baseSwiftDockerImage,
           sdkDirPath: sdkDirPath
         )
-      case .debian(let version):
-        try await generator.downloadDebianPackages(
-          client,
-          engine,
-          requiredPackages: version.requiredPackages,
-          versionsConfiguration: self.versionsConfiguration,
+      case let .localPackage(filePath):
+        try await generator.copyTargetSwift(
+          from: filePath.appending("usr"),
           sdkDirPath: sdkDirPath
         )
-      default:
-        throw
-          GeneratorError
-          .distributionSupportsOnlyDockerGenerator(self.linuxDistribution)
+      case .remoteTarball:
+        try await generator.unpackTargetSwiftPackage(
+          targetSwiftPackagePath: downloadableArtifacts.targetSwift.localPath,
+          relativePathToRoot: [
+            FilePath.Component(self.versionsConfiguration.swiftDistributionName())!
+          ],
+          sdkDirPath: sdkDirPath
+        )
+      case .customSysroot:
+        break
+      }
+
+      logger.info("Removing unused toolchain components from target SDK...")
+      try await generator.removeToolchainComponents(
+        sdkDirPath,
+        platforms: unusedTargetPlatforms,
+        libraries: unusedHostLibraries,
+        binaries: unusedHostBinaries
+      )
+
+      try await generator.createLibSymlink(sdkDirPath: sdkDirPath)
+      try await generator.fixAbsoluteSymlinks(sdkDirPath: sdkDirPath)
+
+      // Swift 6.1 and later do not throw warnings about the SDKSettings.json file missing,
+      // so they don't need this file.
+      if self.versionsConfiguration.swiftVersion.hasAnyPrefix(from: ["5.9", "5.10", "6.0"]) {
+        try await generator.generateSDKSettingsFile(
+          sdkDirPath: sdkDirPath,
+          distribution: linuxDistribution
+        )
       }
     }
 
@@ -295,48 +357,6 @@ package struct LinuxRecipe: SwiftSDKRecipe {
       )
     case .preinstalled:
       break
-    }
-
-    switch self.targetSwiftSource {
-    case let .docker(baseSwiftDockerImage):
-      try await generator.copyTargetSwiftFromDocker(
-        targetDistribution: self.linuxDistribution,
-        baseDockerImage: baseSwiftDockerImage,
-        sdkDirPath: sdkDirPath
-      )
-    case let .localPackage(filePath):
-      try await generator.copyTargetSwift(
-        from: filePath.appending("usr"),
-        sdkDirPath: sdkDirPath
-      )
-    case .remoteTarball:
-      try await generator.unpackTargetSwiftPackage(
-        targetSwiftPackagePath: downloadableArtifacts.targetSwift.localPath,
-        relativePathToRoot: [
-          FilePath.Component(self.versionsConfiguration.swiftDistributionName())!
-        ],
-        sdkDirPath: sdkDirPath
-      )
-    }
-
-    logger.info("Removing unused toolchain components from target SDK...")
-    try await generator.removeToolchainComponents(
-      sdkDirPath,
-      platforms: unusedTargetPlatforms,
-      libraries: unusedHostLibraries,
-      binaries: unusedHostBinaries
-    )
-
-    try await generator.createLibSymlink(sdkDirPath: sdkDirPath)
-    try await generator.fixAbsoluteSymlinks(sdkDirPath: sdkDirPath)
-
-    // Swift 6.1 and later do not throw warnings about the SDKSettings.json file missing,
-    // so they don't need this file.
-    if self.versionsConfiguration.swiftVersion.hasAnyPrefix(from: ["5.9", "5.10", "6.0"]) {
-      try await generator.generateSDKSettingsFile(
-        sdkDirPath: sdkDirPath,
-        distribution: linuxDistribution
-      )
     }
 
     if self.hostSwiftSource != .preinstalled {
